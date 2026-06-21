@@ -115,6 +115,11 @@ box minus the surface's frame extents.
 
 ### Additions
 
+- `ImportMem::try_copy_memory_to_framebuffer` was added (default returns `Ok(false)`), allowing renderers
+  to copy CPU memory directly into a framebuffer's backing storage. The multi-gpu renderer uses it to
+  copy into software/dumb targets (e.g. evdi/DisplayLink) without uploading a texture and rasterizing a
+  blit. `GlesRenderer`/`GlowRenderer` implement it for single-plane dmabuf-backed targets, and
+  `GlesTarget::dmabuf` exposes the backing `Dmabuf`.
 - ExtBackgroundEffect protocol is now available in `smithay::wayland::background_effect` module.
 
 `crate::input::dnd` was introduced to enable implementation of Drag&Drop operations on custom types.

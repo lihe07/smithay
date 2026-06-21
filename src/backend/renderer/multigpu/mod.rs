@@ -1580,35 +1580,58 @@ where
                     return Ok(sync::SyncPoint::signaled());
                 }
 
-                let textures = mappings
-                    .into_iter()
-                    .map(|(mapping, rect)| {
-                        let slice = ExportMem::map_texture(render.renderer_mut(), &mapping)
-                            .map_err(Error::Render::<R, T>)?;
-                        let texture = target
-                            .device
-                            .renderer_mut()
-                            .import_memory(slice, TextureMapping::format(&mapping), rect.size, false)
-                            .map_err(Error::Target)?;
-                        Ok((texture, rect))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                // For each readback region, first try a direct CPU copy into the target
+                // framebuffer. This is the fast path for software / dumb targets (e.g.
+                // evdi/DisplayLink): it skips uploading the slice into a target texture and the
+                // subsequent software-rasterized blit -- both of which are pure overhead when the
+                // target is CPU-backed. Regions the target can't accept a direct copy for fall
+                // back to the regular import_memory + GPU blit below.
+                let mut to_blit = Vec::new();
+                for (mapping, rect) in mappings {
+                    let slice = ExportMem::map_texture(render.renderer_mut(), &mapping)
+                        .map_err(Error::Render::<R, T>)?;
+                    let format = TextureMapping::format(&mapping);
+                    if target
+                        .device
+                        .renderer_mut()
+                        .try_copy_memory_to_framebuffer(target.framebuffer, rect, slice, format)
+                        .map_err(Error::Target)?
+                    {
+                        continue;
+                    }
+                    let texture = target
+                        .device
+                        .renderer_mut()
+                        .import_memory(slice, format, rect.size, false)
+                        .map_err(Error::Target)?;
+                    to_blit.push((texture, rect));
+                }
+
+                if to_blit.is_empty() {
+                    // Everything was copied directly on the CPU; no GPU frame needed.
+                    render
+                        .renderer_mut()
+                        .cleanup_texture_cache()
+                        .map_err(Error::Render)?;
+                    return Ok(sync::SyncPoint::signaled());
+                }
 
                 let mut frame = target
                     .device
                     .renderer_mut()
                     .render(target.framebuffer, self.size, Transform::Normal)
                     .map_err(Error::Target)?;
-                for (texture, rect) in textures {
+                for (texture, rect) in to_blit {
                     for damage_rect in damage.iter().filter_map(|dmg_rect| dmg_rect.intersection(rect)) {
                         let dst = damage_rect
                             .to_logical(1, Transform::Normal, &buffer_size)
                             .to_physical(1);
                         let src = Rectangle::new(damage_rect.loc - rect.loc, damage_rect.size).to_f64();
                         let damage = &[Rectangle::from_size(dst.size)];
-                        frame
-                            .clear(Color32F::TRANSPARENT, &[dst])
-                            .map_err(Error::Target)?;
+                        // The texture is a readback of the (opaque) source framebuffer rendered
+                        // 1:1 covering all of `dst` at alpha 1.0, so it fully overwrites the
+                        // destination; no preceding clear() is needed (it would be a redundant
+                        // second full write of every destination pixel each frame).
                         frame
                             .render_texture_from_to(
                                 &texture,

@@ -145,6 +145,10 @@ enum GlesTargetInternal<'a> {
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
         destruction_callback_sender: Sender<CleanupResource>,
+        /// The dmabuf this target was bound from, if any. Retained so the multi-gpu CPU-copy
+        /// fast path (`ImportMem::try_copy_memory_to_framebuffer`) can map it directly. `None`
+        /// for targets bound from a plain texture.
+        dmabuf: Option<&'a mut Dmabuf>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
@@ -176,6 +180,17 @@ impl Texture for GlesTarget<'_> {
     fn format(&self) -> Option<Fourcc> {
         let (gl_format, _) = self.0.format()?;
         gl_internal_format_to_fourcc(gl_format)
+    }
+}
+
+impl GlesTarget<'_> {
+    /// The [`Dmabuf`] backing this target, if it is a dmabuf-backed (and thus potentially
+    /// CPU-mappable) framebuffer. Used for the direct-CPU-copy fast path on software targets.
+    pub fn dmabuf(&self) -> Option<&Dmabuf> {
+        match &self.0 {
+            GlesTargetInternal::Texture { dmabuf, .. } => dmabuf.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -739,6 +754,7 @@ impl GlesRenderer {
                 sync_lock,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
                 fbo,
+                dmabuf: None,
             }))
         };
 
@@ -1115,6 +1131,86 @@ impl ImportMem for GlesRenderer {
         Ok(())
     }
 
+    fn try_copy_memory_to_framebuffer(
+        &mut self,
+        framebuffer: &GlesTarget<'_>,
+        region: Rectangle<i32, BufferCoord>,
+        data: &[u8],
+        format: Fourcc,
+    ) -> Result<bool, GlesError> {
+        use crate::backend::allocator::{
+            Buffer as _,
+            dmabuf::{DmabufMappingMode, DmabufSyncFlags},
+        };
+
+        // Fast path for CPU-mappable (dumb / evdi-style) targets: memcpy the readback
+        // straight into the framebuffer's backing buffer, skipping the texture upload and
+        // the (software-rasterized) blit. Any condition we can't handle safely returns
+        // `Ok(false)` so the caller falls back to the regular import + blit path.
+        let Some(dmabuf) = framebuffer.dmabuf() else {
+            return Ok(false);
+        };
+        // Only single-plane buffers whose format matches the source data, with a known bpp.
+        // A y-inverted target needs the blit path (which flips during rendering); a straight
+        // top-to-bottom memcpy would come out upside-down, so fall back for those.
+        if dmabuf.num_planes() != 1 || dmabuf.format().code != format || dmabuf.y_inverted() {
+            return Ok(false);
+        }
+        let Some(bpp_bits) = crate::backend::allocator::format::get_bpp(format) else {
+            return Ok(false);
+        };
+        if bpp_bits % 8 != 0 {
+            return Ok(false);
+        }
+        let bpp = bpp_bits / 8;
+
+        if region.loc.x < 0 || region.loc.y < 0 || region.size.w <= 0 || region.size.h <= 0 {
+            return Ok(false);
+        }
+        let (rx, ry) = (region.loc.x as usize, region.loc.y as usize);
+        let (rw, rh) = (region.size.w as usize, region.size.h as usize);
+        let buf_size = dmabuf.size();
+        if rx + rw > buf_size.w as usize || ry + rh > buf_size.h as usize {
+            return Ok(false);
+        }
+        let src_stride = rw * bpp;
+        if data.len() < rh * src_stride {
+            return Ok(false);
+        }
+        let Some(dst_stride) = dmabuf.strides().next().map(|s| s as usize) else {
+            return Ok(false);
+        };
+        // Furthest byte we will touch in the destination mapping.
+        let last_byte = (ry + rh - 1) * dst_stride + (rx + rw) * bpp;
+
+        let mapping = match dmabuf.map_plane(0, DmabufMappingMode::WRITE) {
+            Ok(mapping) => mapping,
+            Err(_) => return Ok(false),
+        };
+        if last_byte > mapping.length() {
+            return Ok(false);
+        }
+
+        let _ = dmabuf.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::WRITE);
+        let dst = mapping.ptr().cast::<u8>();
+        let row_bytes = rw * bpp;
+        for row in 0..rh {
+            // SAFETY: bounds verified above -- `data` holds at least `rh * src_stride` bytes,
+            // and the destination offsets stay within `mapping.length()` (checked via
+            // `last_byte`). Source and destination never overlap (distinct buffers).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(row * src_stride),
+                    dst.add((ry + row) * dst_stride + rx * bpp),
+                    row_bytes,
+                );
+            }
+        }
+        let _ = dmabuf.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::WRITE);
+
+        Ok(true)
+    }
+
     fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>> {
         if self.gl_version.major >= 3 {
             Box::new(SUPPORTED_MEM_FORMATS_3.iter().copied())
@@ -1465,12 +1561,20 @@ impl Bind<EGLSurface> for GlesRenderer {
 
 impl Bind<Dmabuf> for GlesRenderer {
     fn bind<'a>(&mut self, dmabuf: &'a mut Dmabuf) -> Result<GlesTarget<'a>, GlesError> {
-        let mut bind = |dmabuf: &'a mut Dmabuf| {
+        let mut bind = |dmabuf: &'a mut Dmabuf| -> Result<GlesTarget<'a>, GlesError> {
             let texture = self.import_dmabuf(dmabuf, None)?;
-            self.bind_texture(&texture)
+            let mut target = self
+                .bind_texture(&texture)
                 // SAFETY: The lifetime of the target only depends on the dmabuf,
                 // as the GlesTexture is cloned internally.
-                .map(|tex| unsafe { std::mem::transmute::<GlesTarget<'_>, GlesTarget<'a>>(tex) })
+                .map(|tex| unsafe { std::mem::transmute::<GlesTarget<'_>, GlesTarget<'a>>(tex) })?;
+            // Retain the dmabuf in the target so the multi-gpu renderer's CPU-copy fast path
+            // (`ImportMem::try_copy_memory_to_framebuffer`) can map it directly for software
+            // targets, instead of uploading a texture and rasterizing a blit.
+            if let GlesTargetInternal::Texture { dmabuf: slot, .. } = &mut target.0 {
+                *slot = Some(dmabuf);
+            }
+            Ok(target)
         };
 
         bind(dmabuf).inspect_err(|_| {
