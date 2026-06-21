@@ -474,6 +474,18 @@ impl ImportMem for GlowRenderer {
         self.gl.as_mut().update_memory(texture, data, region)
     }
 
+    fn try_copy_memory_to_framebuffer(
+        &mut self,
+        framebuffer: &Self::Framebuffer<'_>,
+        region: Rectangle<i32, BufferCoord>,
+        data: &[u8],
+        format: Fourcc,
+    ) -> Result<bool, Self::Error> {
+        self.gl
+            .as_mut()
+            .try_copy_memory_to_framebuffer(framebuffer, region, data, format)
+    }
+
     fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>> {
         self.gl.as_ref().mem_formats()
     }

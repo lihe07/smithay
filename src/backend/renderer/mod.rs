@@ -541,6 +541,32 @@ pub trait ImportMem: Renderer {
         region: Rectangle<i32, BufferCoord>,
     ) -> Result<(), Self::Error>;
 
+    /// Attempt to copy CPU-side pixel `data` directly into the backing storage of
+    /// `framebuffer`, bypassing a texture upload and GPU blit.
+    ///
+    /// This is a fast path for **software / dumb render targets** (e.g. an evdi/DisplayLink
+    /// device with no GPU): when the framebuffer is backed by CPU-mappable memory, the data
+    /// can be `memcpy`'d straight in, avoiding [`ImportMem::import_memory`] followed by a
+    /// [`Frame::render_texture_from_to`] blit. On a software renderer that blit is a costly
+    /// rasterization that also faults the target buffer's pages every frame.
+    ///
+    /// `data` must be tightly packed in `format` (stride `region.size.w * bytes_per_pixel`)
+    /// and describe exactly `region`, the destination area within the framebuffer.
+    ///
+    /// Returns `Ok(true)` if the copy was performed, or `Ok(false)` if this renderer or this
+    /// framebuffer cannot do a direct CPU copy (the caller must then fall back to
+    /// [`ImportMem::import_memory`] plus a blit). The default implementation returns
+    /// `Ok(false)`.
+    fn try_copy_memory_to_framebuffer(
+        &mut self,
+        _framebuffer: &Self::Framebuffer<'_>,
+        _region: Rectangle<i32, BufferCoord>,
+        _data: &[u8],
+        _format: Fourcc,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Returns supported formats for memory imports.
     fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>>;
 }
